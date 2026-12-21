@@ -109,6 +109,8 @@ end
         with_stub(accepted) do seen
             @test_throws ArgumentError Resend.send_email(hello(; from = "Team\r\nBcc: evil@example.com"))
             @test_throws ArgumentError Resend.send_email(hello(; to = "a@example.com\nb@example.com"))
+            @test_throws ArgumentError Resend.send_email(hello(; from = "a@example.com, b@example.com"))
+            @test_throws ArgumentError Resend.send_email(hello(; to = "\"Jane <jane@example.com>"))
             @test_throws ArgumentError Resend.send_email(hello(; to = "a@example.com, b@example.com"))
             @test_throws ArgumentError Resend.send_email(hello(; to = "a@example.com; b@example.com"))
             @test_throws ArgumentError Resend.send_email(hello(; cc = ["ok@example.com", "bad\r@example.com"]))
@@ -155,6 +157,11 @@ end
             @test err.name == "invalid_batch_response"
         end
 
+        with_stub(req -> (200, """{"data":[{"id":""}]}""")) do seen
+            err = caught(() -> Resend.send_email_batch([hello()]))
+            @test err isa Resend.APIError && err.name == "invalid_batch_response"
+            @test length(seen) == 1
+        end
         with_stub(req -> (422, """{"name":"validation_error","message":"Bad batch item"}""")) do seen
             err = caught(() -> Resend.send_email_batch([hello()]))
             @test err isa Resend.APIError
@@ -223,8 +230,7 @@ end
         # Unpadded Base64 secret and arbitrary lengths (mod 3 == 0, 1, 2) round-trip cleanly.
         @test Resend.verify_webhook(body, id, ts, sig, rstrip(secret, '='); now_unix)
         for sample in (UInt8[], UInt8[0x01], UInt8[0x01, 0x02], UInt8[0x01, 0x02, 0x03], Vector{UInt8}(0x00:0xff))
-            enc = Resend._base64_encode(sample)
-            @test enc == Base64.base64encode(sample)
+            enc = Base64.base64encode(sample)
             if !isempty(sample)
                 @test Resend._base64_decode(enc) == sample
                 @test Resend._base64_decode(rstrip(enc, '=')) == sample
@@ -247,6 +253,10 @@ end
 
         # Rejection cases: wrong secret, tampered body, skew, malformed secret, negative skew.
         @test !Resend.verify_webhook(body, id, ts, sig, rotated_secret; now_unix)
+        @test !Resend.verify_webhook(body, id, ts, chop(sig), secret; now_unix)
+        @test !Resend.verify_webhook(body, id, ts, sig, secret; now_unix = typemax(UInt128))
+        @test !Resend.verify_webhook(HTTP.Request("POST", "/"), secret; now_unix)
+        @test Resend.verify_webhook(view(body, :), id, ts, "v1,invalid $sig", secret; now_unix)
         @test !Resend.verify_webhook(Vector{UInt8}(codeunits(body_str * " ")), id, ts, sig, secret; now_unix)
         @test !Resend.verify_webhook(body, id, string(now_unix - 301), sign_svix(secret, id, string(now_unix - 301), body), secret; now_unix)
         @test !Resend.verify_webhook(body, id, string(now_unix + 301), sign_svix(secret, id, string(now_unix + 301), body), secret; now_unix)

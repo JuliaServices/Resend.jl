@@ -34,16 +34,12 @@ function send_batch()::Bool
 end
 
 function check_webhooks()::Bool
-    raw_key = Vector{UInt8}(codeunits("0123456789abcdef0123456789abcdef"))
-    secret = "whsec_" * Resend._base64_encode(raw_key)
+    # Fixed fixture generated independently with Python hmac and base64.
+    secret = "whsec_MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
     body = Vector{UInt8}(codeunits("{\"type\":\"email.bounced\",\"data\":{\"email_id\":\"em_1\",\"to\":[\"a@example.com\"],\"bounce\":{\"type\":\"Permanent\",\"subType\":\"General\"}}}"))
     id = "msg_trim_1"
     ts = "1700000000"
-    prefix = Vector{UInt8}(codeunits(string(id, '.', ts, '.')))
-    signed = Vector{UInt8}(undef, length(prefix) + length(body))
-    copyto!(signed, 1, prefix, 1, length(prefix))
-    copyto!(signed, length(prefix) + 1, body, 1, length(body))
-    sig = "v1," * Resend._base64_encode(Resend.SHA.hmac_sha256(raw_key, signed))
+    sig = "v1,+8d65vLZoPi520XXv1YSAhSnLSN5tup+ieketMYSZm0="
     verified = Resend.verify_webhook(body, id, ts, sig, secret; now_unix = Int64(1700000000))
     req = Resend.HTTP.Request("POST", "/webhooks/resend",
         ["svix-id" => id, "svix-timestamp" => ts, "svix-signature" => sig], copy(body))

@@ -188,9 +188,10 @@ end
 ```
 """
 function with_resend(f::F, api_key::String; base_url::String = API_BASE_URL) where {F}
+    isempty(strip(api_key)) && throw(ArgumentError("Resend API key is required"))
     occursin(_EMAIL_HEADER_DISALLOWED_CHARS, api_key) &&
         throw(ArgumentError("Resend API key contains invalid control characters"))
-    @with RESEND_CLIENT => Client(api_key, base_url) f()
+    @with RESEND_CLIENT => Client(api_key, String(rstrip(base_url, '/'))) f()
 end
 
 function _get_client()::Client
@@ -205,7 +206,7 @@ function _sanitize_subject(subject::String)::String
     return replace(cleaned, r"\t+" => " ")
 end
 
-function _has_unquoted_separator(value::String)::Bool
+function _single_address(value::String)::Bool
     in_quotes = false
     escaped = false
     for c in value
@@ -216,31 +217,29 @@ function _has_unquoted_separator(value::String)::Bool
         elseif c == '"'
             in_quotes = !in_quotes
         elseif !in_quotes && (c == ',' || c == ';')
-            return true
+            return false
         end
     end
-    return false
+    return !in_quotes
 end
 
 function _validate_header_value(field::String, value::String)
     occursin(_EMAIL_HEADER_DISALLOWED_CHARS, value) &&
-        throw(ArgumentError(("Email " * field) * " contains invalid control characters"))
+        throw(ArgumentError("Email $field contains invalid control characters"))
     return nothing
 end
 
-_validate_email_field(::String, ::Nothing; check_single_address::Bool = false) = nothing
+_validate_address(::String, ::Nothing) = nothing
 
-function _validate_email_field(field::String, value::String; check_single_address::Bool = false)
+function _validate_address(field::String, value::String)
     _validate_header_value(field, value)
-    if check_single_address && _has_unquoted_separator(value)
-        throw(ArgumentError(("Email " * field) * " must be a single address"))
-    end
+    _single_address(value) || throw(ArgumentError("Email $field must be a single address"))
     return nothing
 end
 
-function _validate_email_field(field::String, values::Vector{String}; check_single_address::Bool = false)
+function _validate_address(field::String, values::Vector{String})
     for value in values
-        _validate_email_field(field, value; check_single_address)
+        _validate_address(field, value)
     end
     return nothing
 end
@@ -259,12 +258,12 @@ function _validate_custom_headers(headers::Dict{String,String})
 end
 
 function _sanitize_request(req::SendEmailRequest)::SendEmailRequest
-    _validate_email_field("from", req.from; check_single_address = false)
-    _validate_email_field("to", req.to; check_single_address = true)
-    _validate_email_field("cc", req.cc; check_single_address = true)
-    _validate_email_field("bcc", req.bcc; check_single_address = true)
-    _validate_email_field("reply_to", req.reply_to; check_single_address = true)
-    _validate_email_field("scheduled_at", req.scheduled_at; check_single_address = false)
+    _validate_address("from", req.from)
+    _validate_address("to", req.to)
+    _validate_address("cc", req.cc)
+    _validate_address("bcc", req.bcc)
+    _validate_address("reply_to", req.reply_to)
+    req.scheduled_at === nothing || _validate_header_value("scheduled_at", req.scheduled_at)
     _validate_custom_headers(req.headers)
     # A subject is one line. User-supplied text can hold line breaks (\v matches
     # CR/LF and Unicode line separators) or control characters, so strip controls
@@ -276,16 +275,14 @@ function _sanitize_request(req::SendEmailRequest)::SendEmailRequest
         html = req.html, text = req.text, headers = req.headers)
 end
 
-function _build_headers(client::Client, idempotency_key::Union{String,Nothing};
-                        batch_validation::Union{String,Nothing} = nothing)::Vector{Pair{String,String}}
+function _post(path::String, message, idempotency_key::Union{String,Nothing})
+    client = _get_client()
     headers = Pair{String,String}[
         "Authorization" => "Bearer $(client.api_key)",
         "Content-Type" => "application/json",
         "Accept" => "application/json",
     ]
-    if batch_validation !== nothing
-        push!(headers, "X-Batch-Validation" => batch_validation)
-    end
+    message isa AbstractVector && push!(headers, "X-Batch-Validation" => "strict")
     if idempotency_key !== nothing
         1 <= length(idempotency_key) <= MAX_IDEMPOTENCY_KEY_LENGTH || throw(ArgumentError(
             "Resend idempotency keys are 1 to $MAX_IDEMPOTENCY_KEY_LENGTH characters"))
@@ -293,7 +290,15 @@ function _build_headers(client::Client, idempotency_key::Union{String,Nothing};
             throw(ArgumentError("Resend idempotency key contains invalid control characters"))
         push!(headers, "Idempotency-Key" => idempotency_key)
     end
-    return headers
+    # Both paths leave retries to the caller. A repeated send can duplicate
+    # delivery, and a redirect could forward credentials to another host.
+    response = HTTP.request("POST", client.base_url * path, headers,
+        JSON.json(message; omit_null = true);
+        retry = false, redirect = false, status_exception = false,
+        connect_timeout = CONNECT_TIMEOUT_SECONDS, read_idle_timeout = READ_IDLE_TIMEOUT_SECONDS)
+    body = String(response.body)
+    200 <= response.status < 300 || throw(_api_error(Int(response.status), body))
+    return body, Int(response.status)
 end
 
 """
@@ -311,17 +316,7 @@ of sending again, and refuses the key with a different email (HTTP 409).
 """
 function send_email(req::SendEmailRequest;
                     idempotency_key::Union{String,Nothing} = nothing)::SendEmailResponse
-    sanitized = _sanitize_request(req)
-    client = _get_client()
-    headers = _build_headers(client, idempotency_key)
-    # HTTP.jl resends a request that carries an Idempotency-Key unless retry = false.
-    # Without redirect = false it would send the API key on to a redirect's host.
-    response = HTTP.request("POST", rstrip(client.base_url, '/') * "/emails", headers,
-        JSON.json(sanitized; omit_null = true);
-        retry = false, redirect = false, status_exception = false,
-        connect_timeout = CONNECT_TIMEOUT_SECONDS, read_idle_timeout = READ_IDLE_TIMEOUT_SECONDS)
-    body = String(response.body)
-    200 <= response.status < 300 || throw(_api_error(Int(response.status), body))
+    body, _ = _post("/emails", _sanitize_request(req), idempotency_key)
     return JSON.parse(body, SendEmailResponse)
 end
 
@@ -344,118 +339,49 @@ function send_email_batch(reqs::AbstractVector{SendEmailRequest};
     length(reqs) <= MAX_BATCH_SIZE || throw(ArgumentError(
         "Resend email batches accept at most $MAX_BATCH_SIZE emails"))
     sanitized = SendEmailRequest[_sanitize_request(r) for r in reqs]
-    client = _get_client()
-    headers = _build_headers(client, idempotency_key; batch_validation = "strict")
-    response = HTTP.request("POST", rstrip(client.base_url, '/') * "/emails/batch", headers,
-        JSON.json(sanitized; omit_null = true);
-        retry = false, redirect = false, status_exception = false,
-        connect_timeout = CONNECT_TIMEOUT_SECONDS, read_idle_timeout = READ_IDLE_TIMEOUT_SECONDS)
-    body = String(response.body)
-    200 <= response.status < 300 || throw(_api_error(Int(response.status), body))
+    body, status = _post("/emails/batch", sanitized, idempotency_key)
     parsed = JSON.parse(body, _BatchEmailResponse)
     length(parsed.data) == length(sanitized) || throw(APIError(
-        Int(response.status), "invalid_batch_response",
+        status, "invalid_batch_response",
         "Resend batch returned $(length(parsed.data)) ids for $(length(sanitized)) emails"))
+    any(r -> isempty(strip(r.id)), parsed.data) && throw(APIError(
+        status, "invalid_batch_response", "Resend returned an empty email id"))
     return parsed.data
 end
 
-# Pure byte-level RFC 4648 Base64 codec: avoids Base64.Base64EncodePipe/DecodePipe
-# whose abstract `IO` field fails `juliac --trim=safe` on Julia 1.14.
-const _B64_ALPHABET = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-
-function _base64_encode(bytes::AbstractVector{UInt8})::String
-    n = length(bytes)
-    n == 0 && return ""
-    out = Vector{UInt8}(undef, ((n + 2) ÷ 3) * 4)
-    i = 1
-    j = 1
-    while i + 2 <= n
-        v = (UInt32(bytes[i]) << 16) | (UInt32(bytes[i + 1]) << 8) | UInt32(bytes[i + 2])
-        out[j]     = _B64_ALPHABET[((v >> 18) & 0x3f) + 1]
-        out[j + 1] = _B64_ALPHABET[((v >> 12) & 0x3f) + 1]
-        out[j + 2] = _B64_ALPHABET[((v >> 6)  & 0x3f) + 1]
-        out[j + 3] = _B64_ALPHABET[(v & 0x3f) + 1]
-        i += 3
-        j += 4
+# Use a concrete byte buffer for trimmed executables. Each character adds six
+# bits, leaving at most six unused bits after a byte is emitted.
+const _B64_DIGITS = let digits = fill(Int8(-1), 128)
+    for (i, c) in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+        digits[Int(c) + 1] = Int8(i - 1)
     end
-    rem = n - i + 1
-    if rem == 1
-        v = UInt32(bytes[i]) << 16
-        out[j]     = _B64_ALPHABET[((v >> 18) & 0x3f) + 1]
-        out[j + 1] = _B64_ALPHABET[((v >> 12) & 0x3f) + 1]
-        out[j + 2] = UInt8('=')
-        out[j + 3] = UInt8('=')
-    elseif rem == 2
-        v = (UInt32(bytes[i]) << 16) | (UInt32(bytes[i + 1]) << 8)
-        out[j]     = _B64_ALPHABET[((v >> 18) & 0x3f) + 1]
-        out[j + 1] = _B64_ALPHABET[((v >> 12) & 0x3f) + 1]
-        out[j + 2] = _B64_ALPHABET[((v >> 6)  & 0x3f) + 1]
-        out[j + 3] = UInt8('=')
-    end
-    return String(out)
-end
-
-@inline function _b64_val(b::UInt8)::Int
-    UInt8('A') <= b <= UInt8('Z') && return Int(b - UInt8('A'))
-    UInt8('a') <= b <= UInt8('z') && return Int(b - UInt8('a')) + 26
-    UInt8('0') <= b <= UInt8('9') && return Int(b - UInt8('0')) + 52
-    b == UInt8('+') && return 62
-    b == UInt8('/') && return 63
-    return -1
+    Tuple(digits)
 end
 
 function _base64_decode(s::AbstractString)::Union{Vector{UInt8},Nothing}
-    raw = codeunits(String(s))
-    n = length(raw)
-    (n == 0 || n % 4 == 1) && return nothing
-    # Allow standard padded Base64 as well as unpadded secrets (length % 4 in (2, 3)).
-    pad = if n % 4 == 0
-        raw[n] == UInt8('=') ? (raw[n - 1] == UInt8('=') ? 2 : 1) : 0
-    elseif n % 4 == 2
-        2
-    else
-        1
-    end
-    full_groups = n ÷ 4
-    data_len = n % 4 == 0 ? full_groups * 3 - pad : full_groups * 3 + (3 - pad)
-    out = Vector{UInt8}(undef, data_len)
-    i = 1
-    j = 1
-    limit = n % 4 == 0 && pad > 0 ? n - 4 : full_groups * 4
-    while i <= limit
-        a = _b64_val(raw[i])
-        b = _b64_val(raw[i + 1])
-        c = _b64_val(raw[i + 2])
-        d = _b64_val(raw[i + 3])
-        (a < 0 || b < 0 || c < 0 || d < 0) && return nothing
-        out[j]     = UInt8((a << 2) | (b >> 4))
-        out[j + 1] = UInt8(((b & 0x0f) << 4) | (c >> 2))
-        out[j + 2] = UInt8(((c & 0x03) << 6) | d)
-        i += 4
-        j += 3
-    end
-    if pad == 2
-        a = _b64_val(raw[i])
-        b = _b64_val(raw[i + 1])
-        (a < 0 || b < 0) && return nothing
-        if n % 4 == 0 && (raw[i + 2] != UInt8('=') || raw[i + 3] != UInt8('='))
-            return nothing
+    n = ncodeunits(s)
+    n == 0 && return nothing
+    padding = endswith(s, "==") ? 2 : Int(endswith(s, "="))
+    padding > 0 && n % 4 != 0 && return nothing
+    digits = n - padding
+    digits % 4 == 1 && return nothing
+    out = UInt8[]
+    sizehint!(out, digits - cld(digits, 4))
+    bits = 0
+    buffer = UInt16(0)
+    for i in 1:digits
+        c = codeunit(s, i)
+        digit = c < 128 ? _B64_DIGITS[Int(c) + 1] : Int8(-1)
+        digit < 0 && return nothing
+        buffer = (buffer << 6) | UInt16(digit)
+        bits += 6
+        if bits >= 8
+            bits -= 8
+            push!(out, UInt8(buffer >> bits))
+            buffer &= (UInt16(1) << bits) - UInt16(1)
         end
-        (b & 0x0f) == 0 || return nothing
-        out[j] = UInt8((a << 2) | (b >> 4))
-    elseif pad == 1
-        a = _b64_val(raw[i])
-        b = _b64_val(raw[i + 1])
-        c = _b64_val(raw[i + 2])
-        (a < 0 || b < 0 || c < 0) && return nothing
-        if n % 4 == 0 && raw[i + 3] != UInt8('=')
-            return nothing
-        end
-        (c & 0x03) == 0 || return nothing
-        out[j]     = UInt8((a << 2) | (b >> 4))
-        out[j + 1] = UInt8(((b & 0x0f) << 4) | (c >> 2))
     end
-    return out
+    return iszero(buffer) ? out : nothing
 end
 
 # Constant-time comparison so timing does not reveal where a guess first differs.
@@ -486,29 +412,25 @@ function verify_webhook(body::AbstractVector{UInt8}, svix_id::AbstractString,
                         secret::AbstractString;
                         now_unix::Integer = round(Int64, time()),
                         max_skew::Integer = WEBHOOK_MAX_SKEW_SECONDS)::Bool
-    max_skew < 0 && return false
-    id = strip(svix_id)
-    ts_str = strip(svix_timestamp)
-    sig = strip(svix_signature)
-    sec = strip(secret)
-    (isempty(id) || isempty(ts_str) || isempty(sig) || isempty(sec)) && return false
-    startswith(sec, "whsec_") || return false
-    sent_at = tryparse(Int64, ts_str)
+    max_skew >= 0 && typemin(Int64) <= now_unix <= typemax(Int64) || return false
+    id, timestamp, signature = svix_id, svix_timestamp, svix_signature
+    startswith(secret, "whsec_") || return false
+    (isempty(id) || isempty(timestamp) || isempty(signature)) && return false
+    sent_at = tryparse(Int64, timestamp)
     sent_at === nothing && return false
-    abs(Int128(now_unix) - Int128(sent_at)) <= Int128(max_skew) || return false
-    key = _base64_decode(chopprefix(sec, "whsec_"))
+    abs(Int128(now_unix) - Int128(sent_at)) <= max_skew || return false
+    key = _base64_decode(chopprefix(secret, "whsec_"))
     (key === nothing || isempty(key)) && return false
-    prefix = Vector{UInt8}(codeunits(((String(id) * ".") * String(ts_str)) * "."))
-    signed = Vector{UInt8}(undef, length(prefix) + length(body))
-    copyto!(signed, 1, prefix, 1, length(prefix))
-    copyto!(signed, length(prefix) + 1, body, 1, length(body))
-    expected = Vector{UInt8}(codeunits("v1," * _base64_encode(SHA.hmac_sha256(key, signed))))
+    signed = Vector{UInt8}(codeunits(string(id, '.', timestamp, '.')))
+    append!(signed, body)
+    expected = SHA.hmac_sha256(key, signed)
     matched = false
-    for token in split(sig, ' '; keepempty = false)
-        startswith(token, "v1,") || continue
-        if _equal_bytes(Vector{UInt8}(codeunits(token)), expected)
-            matched = true
-        end
+    for token in eachsplit(signature, ' '; keepempty = false)
+        # A padded 32-byte signature is 44 characters, plus the version.
+        ncodeunits(token) == 47 && startswith(token, "v1,") || continue
+        supplied = _base64_decode(chopprefix(token, "v1,"))
+        supplied === nothing && continue
+        matched |= _equal_bytes(supplied, expected)
     end
     return matched
 end
@@ -519,14 +441,16 @@ function verify_webhook(body::AbstractString, svix_id::AbstractString,
                         secret::AbstractString;
                         now_unix::Integer = round(Int64, time()),
                         max_skew::Integer = WEBHOOK_MAX_SKEW_SECONDS)::Bool
-    return verify_webhook(Vector{UInt8}(codeunits(String(body))), svix_id, svix_timestamp,
+    return verify_webhook(codeunits(String(body)), svix_id, svix_timestamp,
         svix_signature, secret; now_unix, max_skew)
 end
 
 function verify_webhook(req::HTTP.Request, secret::AbstractString;
                         now_unix::Integer = round(Int64, time()),
                         max_skew::Integer = WEBHOOK_MAX_SKEW_SECONDS)::Bool
-    return verify_webhook(Vector{UInt8}(req.body), HTTP.header(req, "svix-id", ""),
+    body = req.body
+    body isa HTTP.BytesBody || return false
+    return verify_webhook(Vector{UInt8}(body), HTTP.header(req, "svix-id", ""),
         HTTP.header(req, "svix-timestamp", ""), HTTP.header(req, "svix-signature", ""),
         secret; now_unix, max_skew)
 end
@@ -543,8 +467,8 @@ parse_webhook(body::AbstractVector{UInt8})::WebhookEvent =
 parse_webhook(body::AbstractString)::WebhookEvent =
     JSON.parse(String(body), WebhookEvent)
 parse_webhook(body::HTTP.BytesBody)::WebhookEvent =
-    parse_webhook(Vector{UInt8}(body))
+    JSON.parse(String(Vector{UInt8}(body)), WebhookEvent)
 parse_webhook(req::HTTP.Request)::WebhookEvent =
-    parse_webhook(Vector{UInt8}(req.body))
+    parse_webhook(req.body)
 
 end # module Resend
