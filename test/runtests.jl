@@ -1,4 +1,4 @@
-using Test, Resend, HTTP, JSON, Sockets
+using Base64, HTTP, JSON, Resend, SHA, Sockets, Test
 
 const KEY = "re_test_key"
 
@@ -15,7 +15,7 @@ function with_stub(f, answer; server_kwargs...)
     seen = NamedTuple[]
     server = HTTP.serve!("127.0.0.1", port; server_kwargs...) do req
         headers = Dict(name => HTTP.header(req, name, "") for name in
-            ("Authorization", "Content-Type", "Idempotency-Key"))
+            ("Authorization", "Content-Type", "Idempotency-Key", "X-Batch-Validation"))
         push!(seen, (; method = req.method, target = req.target, body = String(req.body), headers))
         status, body = answer(req)
         return HTTP.Response(status, ["Content-Type" => "application/json"], body)
@@ -33,6 +33,12 @@ hello(; kwargs...) = Resend.SendEmailRequest(; from = "Team <team@example.com>",
     to = "player@example.com", subject = "Hello", text = "Hi there.", kwargs...)
 
 caught(f) = try f(); nothing catch e; e end
+
+function sign_svix(secret::String, id::String, ts::String, body::Vector{UInt8})
+    key = Base64.base64decode(chopprefix(secret, "whsec_"))
+    payload = vcat(Vector{UInt8}(codeunits("$(id).$(ts).")), body)
+    return "v1," * Base64.base64encode(SHA.hmac_sha256(key, payload))
+end
 
 @testset "Resend" begin
     @testset "send_email posts the request as JSON and parses the answer" begin
@@ -82,8 +88,93 @@ caught(f) = try f(); nothing catch e; e end
         with_stub(accepted) do seen
             @test_throws ArgumentError Resend.send_email(hello(); idempotency_key = "")
             @test_throws ArgumentError Resend.send_email(hello(); idempotency_key = "k"^257)
+            @test_throws ArgumentError Resend.send_email(hello(); idempotency_key = "bad\r\nkey")
             Resend.send_email(hello(); idempotency_key = "k"^256)
             @test length(seen) == 1
+        end
+    end
+
+    @testset "request sanitization prevents header injection and flattens subjects" begin
+        with_stub(accepted) do seen
+            # Subjects flatten CR/LF, Unicode line separators, and tabs, and strip controls/bidi.
+            Resend.send_email(hello(; subject = "Spring\r\nLeague\u2028Update\t\u202e2026\x07"))
+            @test JSON.parse(only(seen).body)["subject"] == "Spring League Update 2026"
+        end
+        with_stub(accepted) do seen
+            # Quoted comma in display name is valid RFC 5322.
+            Resend.send_email(hello(; from = "\"Acme, Inc.\" <team@example.com>",
+                to = "\"Doe, Jane\" <jane@example.com>"))
+            @test length(seen) == 1
+        end
+        with_stub(accepted) do seen
+            @test_throws ArgumentError Resend.send_email(hello(; from = "Team\r\nBcc: evil@example.com"))
+            @test_throws ArgumentError Resend.send_email(hello(; to = "a@example.com\nb@example.com"))
+            @test_throws ArgumentError Resend.send_email(hello(; from = "a@example.com, b@example.com"))
+            @test_throws ArgumentError Resend.send_email(hello(; to = "\"Jane <jane@example.com>"))
+            @test_throws ArgumentError Resend.send_email(hello(; to = "a@example.com, b@example.com"))
+            @test_throws ArgumentError Resend.send_email(hello(; to = "a@example.com; b@example.com"))
+            @test_throws ArgumentError Resend.send_email(hello(; cc = ["ok@example.com", "bad\r@example.com"]))
+            @test_throws ArgumentError Resend.send_email(hello(; bcc = "a@example.com, b@example.com"))
+            @test_throws ArgumentError Resend.send_email(hello(; reply_to = "coach@example.com\r\nX-Bad: 1"))
+            @test_throws ArgumentError Resend.send_email(hello(; scheduled_at = "in 1 hour\n"))
+            @test_throws ArgumentError Resend.send_email(hello(; headers = Dict("Bad Header" => "1")))
+            @test_throws ArgumentError Resend.send_email(hello(; headers = Dict("Bcc" => "evil@example.com")))
+            @test_throws ArgumentError Resend.send_email(hello(; headers = Dict("X-Ref" => "val\r\nInject: 1")))
+            @test isempty(seen)
+        end
+        @test_throws ArgumentError Resend.with_resend(() -> nothing, "re_bad\r\nkey")
+    end
+
+    @testset "send_email_batch sends up to 100 emails with strict validation" begin
+        with_stub(req -> (200, """{"data":[{"id":"e1"},{"id":"e2"}]}""")) do seen
+            @test Resend.send_email_batch(Resend.SendEmailRequest[]) == Resend.SendEmailResponse[]
+            @test isempty(seen)
+
+            reqs = [
+                hello(; to = "a@example.com", subject = "One\nLine"),
+                hello(; to = "b@example.com", subject = "Two"),
+            ]
+            responses = Resend.send_email_batch(reqs; idempotency_key = "batch-1")
+            @test length(responses) == 2
+            @test responses[1].id == "e1"
+            @test responses[2].id == "e2"
+
+            request = only(seen)
+            @test request.method == "POST"
+            @test request.target == "/emails/batch"
+            @test request.headers["Authorization"] == "Bearer $KEY"
+            @test request.headers["X-Batch-Validation"] == "strict"
+            @test request.headers["Idempotency-Key"] == "batch-1"
+            payload = JSON.parse(request.body)
+            @test length(payload) == 2
+            @test payload[1]["subject"] == "One Line"
+            @test payload[2]["to"] == "b@example.com"
+        end
+
+        with_stub(req -> (200, """{"data":[{"id":"e1"}]}""")) do seen
+            err = caught(() -> Resend.send_email_batch([hello(), hello()]))
+            @test err isa Resend.APIError
+            @test err.name == "invalid_batch_response"
+        end
+
+        with_stub(req -> (200, """{"data":[{"id":""}]}""")) do seen
+            err = caught(() -> Resend.send_email_batch([hello()]))
+            @test err isa Resend.APIError && err.name == "invalid_batch_response"
+            @test length(seen) == 1
+        end
+        with_stub(req -> (422, """{"name":"validation_error","message":"Bad batch item"}""")) do seen
+            err = caught(() -> Resend.send_email_batch([hello()]))
+            @test err isa Resend.APIError
+            @test err.status == 422
+            @test err.name == "validation_error"
+            @test !Resend.is_retryable(err)
+        end
+
+        with_stub(accepted) do seen
+            too_many = [hello() for _ in 1:(Resend.MAX_BATCH_SIZE + 1)]
+            @test_throws ArgumentError Resend.send_email_batch(too_many)
+            @test_throws ArgumentError Resend.send_email_batch([hello(; to = "bad\r\n@example.com")])
+            @test isempty(seen)
         end
     end
 
@@ -107,6 +198,88 @@ caught(f) = try f(); nothing catch e; e end
         with_stub(req -> (502, "")) do seen
             @test caught(() -> Resend.send_email(hello())).message == "Resend answered HTTP 502"
         end
+    end
+
+    @testset "is_retryable classifies transient Resend APIError responses" begin
+        @test Resend.is_retryable(Resend.APIError(408, "", "timeout"))
+        @test Resend.is_retryable(Resend.APIError(425, "", "too early"))
+        @test Resend.is_retryable(Resend.APIError(429, "rate_limit_exceeded", "slow down"))
+        @test Resend.is_retryable(Resend.APIError(500, "internal_server_error", "oops"))
+        @test Resend.is_retryable(Resend.APIError(503, "", "unavailable"))
+        @test Resend.is_retryable(Resend.APIError(409, "concurrent_idempotent_requests", "in flight"))
+        @test Resend.is_retryable(Resend.APIError(409, "resource_locked", "locked"))
+        @test !Resend.is_retryable(Resend.APIError(409, "invalid_idempotent_request", "different payload"))
+        @test !Resend.is_retryable(Resend.APIError(400, "validation_error", "bad"))
+        @test !Resend.is_retryable(Resend.APIError(401, "invalid_api_key", "unauthorized"))
+        @test !Resend.is_retryable(Resend.APIError(422, "validation_error", "bad"))
+    end
+
+    @testset "verify_webhook and parse_webhook handle Standard Webhooks (Svix) deliveries" begin
+        secret = "whsec_" * Base64.base64encode(Vector{UInt8}("0123456789abcdef0123456789abcdef"))
+        rotated_secret = "whsec_" * Base64.base64encode(Vector{UInt8}("fedcba9876543210fedcba9876543210"))
+        body_str = """{"type":"email.bounced","created_at":"2026-11-14T09:00:00Z","data":{"email_id":"em_123","from":"Team <team@example.com>","to":["player@example.com"],"subject":"Hello","bounce":{"type":"Permanent","subType":"General","message":"Mailbox full"}}}"""
+        body = Vector{UInt8}(codeunits(body_str))
+        id = "msg_01JABC"
+        now_unix = Int64(1_700_000_000)
+        ts = string(now_unix)
+        sig = sign_svix(secret, id, ts, body)
+        old_sig = sign_svix(rotated_secret, id, ts, body)
+
+        @test Resend.verify_webhook(body, id, ts, sig, secret; now_unix)
+        @test Resend.verify_webhook(body_str, id, ts, sig, secret; now_unix)
+        # Unpadded Base64 secret and arbitrary lengths (mod 3 == 0, 1, 2) round-trip cleanly.
+        @test Resend.verify_webhook(body, id, ts, sig, rstrip(secret, '='); now_unix)
+        for sample in (UInt8[], UInt8[0x01], UInt8[0x01, 0x02], UInt8[0x01, 0x02, 0x03], Vector{UInt8}(0x00:0xff))
+            enc = Base64.base64encode(sample)
+            if !isempty(sample)
+                @test Resend._base64_decode(enc) == sample
+                @test Resend._base64_decode(rstrip(enc, '=')) == sample
+            end
+        end
+        @test Resend._base64_decode("A") === nothing
+        @test Resend._base64_decode("AB==") === nothing  # non-canonical trailing bits
+        @test Resend._base64_decode("A=AA") === nothing  # misplaced padding
+        # Body is not mutated.
+        @test String(copy(body)) == body_str
+        # Secret rotation: multiple space-separated signatures, any valid v1 matches.
+        @test Resend.verify_webhook(body, id, ts, "$(old_sig) $(sig)", secret; now_unix)
+        @test Resend.verify_webhook(body, id, ts, "v2,ignored $(sig)", secret; now_unix)
+        # HTTP.Request overload reads svix-* headers and leaves req.body readable.
+        req = HTTP.Request("POST", "/webhooks/resend",
+            ["svix-id" => id, "svix-timestamp" => ts, "svix-signature" => sig], copy(body))
+        @test Resend.verify_webhook(req, secret; now_unix)
+        @test Resend.parse_webhook(req.body).data.email_id == "em_123"
+        @test Resend.parse_webhook(req).type == "email.bounced"
+
+        # Rejection cases: wrong secret, tampered body, skew, malformed secret, negative skew.
+        @test !Resend.verify_webhook(body, id, ts, sig, rotated_secret; now_unix)
+        @test !Resend.verify_webhook(body, id, ts, chop(sig), secret; now_unix)
+        @test !Resend.verify_webhook(body, id, ts, sig, secret; now_unix = typemax(UInt128))
+        @test !Resend.verify_webhook(HTTP.Request("POST", "/"), secret; now_unix)
+        @test Resend.verify_webhook(view(body, :), id, ts, "v1,invalid $sig", secret; now_unix)
+        @test !Resend.verify_webhook(Vector{UInt8}(codeunits(body_str * " ")), id, ts, sig, secret; now_unix)
+        @test !Resend.verify_webhook(body, id, string(now_unix - 301), sign_svix(secret, id, string(now_unix - 301), body), secret; now_unix)
+        @test !Resend.verify_webhook(body, id, string(now_unix + 301), sign_svix(secret, id, string(now_unix + 301), body), secret; now_unix)
+        @test !Resend.verify_webhook(body, id, ts, sig, chopprefix(secret, "whsec_"); now_unix)
+        @test !Resend.verify_webhook(body, id, ts, sig, "whsec_!!!not-base64!!!"; now_unix)
+        @test !Resend.verify_webhook(body, id, ts, sig, "whsec_"; now_unix)
+        @test !Resend.verify_webhook(body, "", ts, sig, secret; now_unix)
+        @test !Resend.verify_webhook(body, id, "not-a-number", sig, secret; now_unix)
+        @test !Resend.verify_webhook(body, id, ts, sig, secret; now_unix, max_skew = -1)
+
+        event = Resend.parse_webhook(body)
+        @test String(copy(body)) == body_str
+        @test event isa Resend.WebhookEvent
+        @test event.type == "email.bounced"
+        @test event.created_at == "2026-11-14T09:00:00Z"
+        @test event.data !== nothing
+        @test event.data.email_id == "em_123"
+        @test event.data.to == ["player@example.com"]
+        @test event.data.bounce !== nothing
+        @test event.data.bounce.type == "Permanent"
+        @test event.data.bounce.subType == "General"
+        @test event.data.bounce.message == "Mailbox full"
+        @test Resend.parse_webhook(body_str).data.email_id == "em_123"
     end
 
     @testset "a send is never repeated, even with an idempotency key" begin
@@ -154,6 +327,7 @@ caught(f) = try f(); nothing catch e; e end
 
     @testset "sends need a client" begin
         @test_throws ErrorException Resend.send_email(hello())
+        @test_throws ErrorException Resend.send_email_batch([hello()])
         @test Resend.with_resend(() -> 42, KEY) == 42
     end
 end
