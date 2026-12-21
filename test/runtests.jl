@@ -195,10 +195,12 @@ end
 
     @testset "is_retryable classifies transient Resend APIError responses" begin
         @test Resend.is_retryable(Resend.APIError(408, "", "timeout"))
+        @test Resend.is_retryable(Resend.APIError(425, "", "too early"))
         @test Resend.is_retryable(Resend.APIError(429, "rate_limit_exceeded", "slow down"))
         @test Resend.is_retryable(Resend.APIError(500, "internal_server_error", "oops"))
         @test Resend.is_retryable(Resend.APIError(503, "", "unavailable"))
         @test Resend.is_retryable(Resend.APIError(409, "concurrent_idempotent_requests", "in flight"))
+        @test Resend.is_retryable(Resend.APIError(409, "resource_locked", "locked"))
         @test !Resend.is_retryable(Resend.APIError(409, "invalid_idempotent_request", "different payload"))
         @test !Resend.is_retryable(Resend.APIError(400, "validation_error", "bad"))
         @test !Resend.is_retryable(Resend.APIError(401, "invalid_api_key", "unauthorized"))
@@ -218,6 +220,19 @@ end
 
         @test Resend.verify_webhook(body, id, ts, sig, secret; now_unix)
         @test Resend.verify_webhook(body_str, id, ts, sig, secret; now_unix)
+        # Unpadded Base64 secret and arbitrary lengths (mod 3 == 0, 1, 2) round-trip cleanly.
+        @test Resend.verify_webhook(body, id, ts, sig, rstrip(secret, '='); now_unix)
+        for sample in (UInt8[], UInt8[0x01], UInt8[0x01, 0x02], UInt8[0x01, 0x02, 0x03], Vector{UInt8}(0x00:0xff))
+            enc = Resend._base64_encode(sample)
+            @test enc == Base64.base64encode(sample)
+            if !isempty(sample)
+                @test Resend._base64_decode(enc) == sample
+                @test Resend._base64_decode(rstrip(enc, '=')) == sample
+            end
+        end
+        @test Resend._base64_decode("A") === nothing
+        @test Resend._base64_decode("AB==") === nothing  # non-canonical trailing bits
+        @test Resend._base64_decode("A=AA") === nothing  # misplaced padding
         # Body is not mutated.
         @test String(copy(body)) == body_str
         # Secret rotation: multiple space-separated signatures, any valid v1 matches.

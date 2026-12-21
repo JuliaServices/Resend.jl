@@ -64,7 +64,7 @@ You can also pass raw `body`, `svix_id`, `svix_timestamp`, `svix_signature`, and
 - `Resend.APIError`: Resend refused the request. It carries the HTTP `status`,
   Resend's error `name` (such as `"validation_error"`), and its `message`.
   `Resend.is_retryable(err)` reports whether a refusal is transient (HTTP 408,
-  429, 5xx, or 409 `concurrent_idempotent_requests`).
+  425, 429, 5xx, or 409 `concurrent_idempotent_requests` / `resource_locked`).
 - HTTP.jl's connection and timeout errors: Resend could not be reached (10 s to
   connect, 30 s without a byte of the answer).
 

@@ -12,7 +12,7 @@ The package compiles with `juliac --trim=safe`.
 """
 module Resend
 
-using Base64, HTTP, JSON, SHA, ScopedValues
+using HTTP, JSON, SHA, ScopedValues
 
 "Resend's API host."
 const API_BASE_URL = "https://api.resend.com"
@@ -139,11 +139,12 @@ Base.showerror(io::IO, e::APIError) = print(io, "Resend.APIError (HTTP ", e.stat
     is_retryable(e::APIError) -> Bool
 
 Whether `e` is a transient Resend refusal that can succeed if retried with the
-same `idempotency_key`: HTTP 408, 429, 5xx, or 409 `concurrent_idempotent_requests`.
+same `idempotency_key`: HTTP 408, 425, 429, 5xx, or 409
+`concurrent_idempotent_requests` / `resource_locked`.
 """
 function is_retryable(e::APIError)::Bool
-    return e.status == 408 || e.status == 429 || (500 <= e.status < 600) ||
-           (e.status == 409 && e.name == "concurrent_idempotent_requests")
+    return e.status == 408 || e.status == 425 || e.status == 429 || (500 <= e.status < 600) ||
+           (e.status == 409 && (e.name == "concurrent_idempotent_requests" || e.name == "resource_locked"))
 end
 
 @defaults struct _ErrorBody
@@ -358,6 +359,105 @@ function send_email_batch(reqs::AbstractVector{SendEmailRequest};
     return parsed.data
 end
 
+# Pure byte-level RFC 4648 Base64 codec: avoids Base64.Base64EncodePipe/DecodePipe
+# whose abstract `IO` field fails `juliac --trim=safe` on Julia 1.14.
+const _B64_ALPHABET = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+function _base64_encode(bytes::AbstractVector{UInt8})::String
+    n = length(bytes)
+    n == 0 && return ""
+    out = Vector{UInt8}(undef, ((n + 2) ÷ 3) * 4)
+    i = 1
+    j = 1
+    while i + 2 <= n
+        v = (UInt32(bytes[i]) << 16) | (UInt32(bytes[i + 1]) << 8) | UInt32(bytes[i + 2])
+        out[j]     = _B64_ALPHABET[((v >> 18) & 0x3f) + 1]
+        out[j + 1] = _B64_ALPHABET[((v >> 12) & 0x3f) + 1]
+        out[j + 2] = _B64_ALPHABET[((v >> 6)  & 0x3f) + 1]
+        out[j + 3] = _B64_ALPHABET[(v & 0x3f) + 1]
+        i += 3
+        j += 4
+    end
+    rem = n - i + 1
+    if rem == 1
+        v = UInt32(bytes[i]) << 16
+        out[j]     = _B64_ALPHABET[((v >> 18) & 0x3f) + 1]
+        out[j + 1] = _B64_ALPHABET[((v >> 12) & 0x3f) + 1]
+        out[j + 2] = UInt8('=')
+        out[j + 3] = UInt8('=')
+    elseif rem == 2
+        v = (UInt32(bytes[i]) << 16) | (UInt32(bytes[i + 1]) << 8)
+        out[j]     = _B64_ALPHABET[((v >> 18) & 0x3f) + 1]
+        out[j + 1] = _B64_ALPHABET[((v >> 12) & 0x3f) + 1]
+        out[j + 2] = _B64_ALPHABET[((v >> 6)  & 0x3f) + 1]
+        out[j + 3] = UInt8('=')
+    end
+    return String(out)
+end
+
+@inline function _b64_val(b::UInt8)::Int
+    UInt8('A') <= b <= UInt8('Z') && return Int(b - UInt8('A'))
+    UInt8('a') <= b <= UInt8('z') && return Int(b - UInt8('a')) + 26
+    UInt8('0') <= b <= UInt8('9') && return Int(b - UInt8('0')) + 52
+    b == UInt8('+') && return 62
+    b == UInt8('/') && return 63
+    return -1
+end
+
+function _base64_decode(s::AbstractString)::Union{Vector{UInt8},Nothing}
+    raw = codeunits(String(s))
+    n = length(raw)
+    (n == 0 || n % 4 == 1) && return nothing
+    # Allow standard padded Base64 as well as unpadded secrets (length % 4 in (2, 3)).
+    pad = if n % 4 == 0
+        raw[n] == UInt8('=') ? (raw[n - 1] == UInt8('=') ? 2 : 1) : 0
+    elseif n % 4 == 2
+        2
+    else
+        1
+    end
+    full_groups = n ÷ 4
+    data_len = n % 4 == 0 ? full_groups * 3 - pad : full_groups * 3 + (3 - pad)
+    out = Vector{UInt8}(undef, data_len)
+    i = 1
+    j = 1
+    limit = n % 4 == 0 && pad > 0 ? n - 4 : full_groups * 4
+    while i <= limit
+        a = _b64_val(raw[i])
+        b = _b64_val(raw[i + 1])
+        c = _b64_val(raw[i + 2])
+        d = _b64_val(raw[i + 3])
+        (a < 0 || b < 0 || c < 0 || d < 0) && return nothing
+        out[j]     = UInt8((a << 2) | (b >> 4))
+        out[j + 1] = UInt8(((b & 0x0f) << 4) | (c >> 2))
+        out[j + 2] = UInt8(((c & 0x03) << 6) | d)
+        i += 4
+        j += 3
+    end
+    if pad == 2
+        a = _b64_val(raw[i])
+        b = _b64_val(raw[i + 1])
+        (a < 0 || b < 0) && return nothing
+        if n % 4 == 0 && (raw[i + 2] != UInt8('=') || raw[i + 3] != UInt8('='))
+            return nothing
+        end
+        (b & 0x0f) == 0 || return nothing
+        out[j] = UInt8((a << 2) | (b >> 4))
+    elseif pad == 1
+        a = _b64_val(raw[i])
+        b = _b64_val(raw[i + 1])
+        c = _b64_val(raw[i + 2])
+        (a < 0 || b < 0 || c < 0) && return nothing
+        if n % 4 == 0 && raw[i + 3] != UInt8('=')
+            return nothing
+        end
+        (c & 0x03) == 0 || return nothing
+        out[j]     = UInt8((a << 2) | (b >> 4))
+        out[j + 1] = UInt8(((b & 0x0f) << 4) | (c >> 2))
+    end
+    return out
+end
+
 # Constant-time comparison so timing does not reveal where a guess first differs.
 function _equal_bytes(a::AbstractVector{UInt8}, b::AbstractVector{UInt8})::Bool
     length(a) == length(b) || return false
@@ -396,17 +496,13 @@ function verify_webhook(body::AbstractVector{UInt8}, svix_id::AbstractString,
     sent_at = tryparse(Int64, ts_str)
     sent_at === nothing && return false
     abs(Int128(now_unix) - Int128(sent_at)) <= Int128(max_skew) || return false
-    key = try
-        Base64.base64decode(chopprefix(sec, "whsec_"))
-    catch
-        return false
-    end
-    isempty(key) && return false
+    key = _base64_decode(chopprefix(sec, "whsec_"))
+    (key === nothing || isempty(key)) && return false
     prefix = Vector{UInt8}(codeunits(((String(id) * ".") * String(ts_str)) * "."))
     signed = Vector{UInt8}(undef, length(prefix) + length(body))
     copyto!(signed, 1, prefix, 1, length(prefix))
     copyto!(signed, length(prefix) + 1, body, 1, length(body))
-    expected = Vector{UInt8}(codeunits("v1," * Base64.base64encode(SHA.hmac_sha256(key, signed))))
+    expected = Vector{UInt8}(codeunits("v1," * _base64_encode(SHA.hmac_sha256(key, signed))))
     matched = false
     for token in split(sig, ' '; keepempty = false)
         startswith(token, "v1,") || continue
