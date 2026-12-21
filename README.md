@@ -2,10 +2,13 @@
 
 [![CI](https://github.com/JuliaServices/Resend.jl/actions/workflows/ci.yml/badge.svg)](https://github.com/JuliaServices/Resend.jl/actions/workflows/ci.yml)
 
-Send email from Julia through [Resend](https://resend.com)'s API. Requests and
-answers are typed structs, and the package compiles with `juliac --trim=safe`.
+Send email from Julia through [Resend](https://resend.com)'s API and verify
+Resend webhooks. Requests and answers are typed structs, and the package
+compiles with `juliac --trim=safe`.
 
-It covers sending one email (`POST /emails`) and grows as callers need more.
+It covers sending one email (`POST /emails`), batch sending up to 100 emails
+(`POST /emails/batch`), and verifying and parsing Svix / Standard Webhooks
+deliveries.
 
 ## Use
 
@@ -28,18 +31,44 @@ end
 
 `SendEmailRequest` takes Resend's fields: `from`, `to`, `subject`, `text`,
 `html`, `cc`, `bcc`, `reply_to`, `scheduled_at`, and `headers`. Fields left
-`nothing` are not sent.
+`nothing` are not sent. Control characters in header fields and envelope-overriding
+custom headers are rejected with `ArgumentError`, and line breaks or tabs in
+`subject` are flattened to spaces.
+
+To send up to `Resend.MAX_BATCH_SIZE` (100) emails in one strict-validation
+request, pass a vector of `SendEmailRequest`s to `Resend.send_email_batch`:
+
+```julia
+responses = Resend.send_email_batch(requests; idempotency_key = "batch-42")
+```
 
 Pass `base_url` to `with_resend` to point the client at another server, such as
 a local stub in tests.
+
+## Webhooks
+
+Verify Resend's `svix-id`, `svix-timestamp`, and `svix-signature` headers with
+your `whsec_` signing secret before parsing the JSON payload:
+
+```julia
+if Resend.verify_webhook(req, ENV["RESEND_WEBHOOK_SECRET"])
+    event = Resend.parse_webhook(req.body)
+end
+```
+
+You can also pass raw `body`, `svix_id`, `svix_timestamp`, `svix_signature`, and
+`secret` directly to `Resend.verify_webhook`.
 
 ## Errors and retries
 
 - `Resend.APIError`: Resend refused the request. It carries the HTTP `status`,
   Resend's error `name` (such as `"validation_error"`), and its `message`.
+  `Resend.is_retryable(err)` reports whether a refusal is transient (HTTP 408,
+  429, 5xx, or 409 `concurrent_idempotent_requests`).
 - HTTP.jl's connection and timeout errors: Resend could not be reached (10 s to
   connect, 30 s without a byte of the answer).
 
-`send_email` never sends a request twice. A send whose answer was lost may still
-have gone out, so retry with the same `idempotency_key`: for 24 hours Resend
-answers a repeated key with the first send's answer instead of sending again.
+`send_email` and `send_email_batch` never send a request twice. A send whose
+answer was lost may still have gone out, so retry with the same
+`idempotency_key`: for 24 hours Resend answers a repeated key with the first
+send's answer instead of sending again.
