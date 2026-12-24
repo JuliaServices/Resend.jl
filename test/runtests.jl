@@ -9,19 +9,20 @@ function free_port()
 end
 
 # Runs `f(seen)` inside `with_resend`, pointed at a local server that answers every
-# request with `answer(req)` (a status and a body) and records each request in `seen`.
-function with_stub(f, answer; server_kwargs...)
+# request with `answer(req)` (a status, a body, and any more headers) and records each
+# request in `seen`.
+function with_stub(f, answer; retries = 0, server_kwargs...)
     port = free_port()
     seen = NamedTuple[]
     server = HTTP.serve!("127.0.0.1", port; server_kwargs...) do req
         headers = Dict(name => HTTP.header(req, name, "") for name in
             ("Authorization", "Content-Type", "Idempotency-Key", "X-Batch-Validation"))
         push!(seen, (; method = req.method, target = req.target, body = String(req.body), headers))
-        status, body = answer(req)
-        return HTTP.Response(status, ["Content-Type" => "application/json"], body)
+        status, body, headers... = answer(req)
+        return HTTP.Response(status, ["Content-Type" => "application/json", headers...], body)
     end
     try
-        return Resend.with_resend(() -> f(seen), KEY; base_url = "http://127.0.0.1:$port")
+        return Resend.with_resend(() -> f(seen), KEY; base_url = "http://127.0.0.1:$port", retries)
     finally
         close(server)
     end
@@ -282,17 +283,12 @@ end
         @test Resend.parse_webhook(body_str).data.email_id == "em_123"
     end
 
-    @testset "a send is never repeated, even with an idempotency key" begin
-        # HTTP.jl would resend a keyed request after a 503; the caller decides instead.
-        with_stub(req -> (503, """{"name":"internal_server_error","message":"Try again."}""")) do seen
-            err = caught(() -> Resend.send_email(hello(); idempotency_key = "k1"))
-            @test err isa Resend.APIError && err.status == 503
-            @test length(seen) == 1
-        end
-        # A server that closes the connection without answering.
+    # Sends to a server that closes each connection without answering, and returns the error
+    # and how many connections it took.
+    function send_to_a_dropping_server(; retries, idempotency_key)
         port, listener = Sockets.listenany(Sockets.localhost, 0)
         connections = Ref(0)
-        acceptor = @async try
+        @async try
             while true
                 sock = Sockets.accept(listener)
                 connections[] += 1
@@ -302,17 +298,66 @@ end
         catch
         end
         err = try
-            Resend.with_resend(KEY; base_url = "http://127.0.0.1:$port") do
-                Resend.send_email(hello(); idempotency_key = "k2")
+            Resend.with_resend(KEY; base_url = "http://127.0.0.1:$port", retries) do
+                caught(() -> Resend.send_email(hello(); idempotency_key))
             end
-            nothing
-        catch e
-            e
         finally
             close(listener)
         end
+        return err, connections[]
+    end
+    busy = """{"name":"rate_limit_exceeded","message":"Too many requests."}"""
+
+    @testset "a send is not repeated unless asked, even with an idempotency key" begin
+        with_stub(req -> (503, """{"name":"internal_server_error","message":"Try again."}""")) do seen
+            err = caught(() -> Resend.send_email(hello(); idempotency_key = "k1"))
+            @test err isa Resend.APIError && err.status == 503
+            @test length(seen) == 1
+        end
+        err, connections = send_to_a_dropping_server(; retries = 0, idempotency_key = "k2")
         @test err !== nothing && !(err isa Resend.APIError)
-        @test connections[] == 1
+        @test connections == 1
+        @test_throws ArgumentError Resend.with_resend(() -> nothing, KEY; retries = -1)
+    end
+
+    @testset "retries waits as long as Resend asks and sends the same request again" begin
+        calls = Ref(0)
+        first_refused(req) = (calls[] += 1) == 1 ? (429, busy, "Retry-After" => "1") : accepted(req)
+        with_stub(first_refused; retries = 2) do seen
+            seconds = @elapsed response = Resend.send_email(hello(); idempotency_key = "k3")
+            @test response.id == "email_1"
+            @test length(seen) == 2 && seen[1] == seen[2]
+            @test seconds >= 1
+        end
+        with_stub(req -> (503, "down"); retries = 2) do seen
+            err = caught(() -> Resend.send_email_batch([hello()]; idempotency_key = "k4"))
+            @test err isa Resend.APIError && err.status == 503
+            @test length(seen) == 3
+        end
+        err, connections = send_to_a_dropping_server(; retries = 2, idempotency_key = "k5")
+        @test err !== nothing && !(err isa Resend.APIError)
+        @test connections == 3
+    end
+
+    @testset "retries never repeats a request that could deliver twice or can't succeed soon" begin
+        # Without a key, Resend can't tell a repeated send from a new one.
+        with_stub(req -> (429, busy, "Retry-After" => "1"); retries = 2) do seen
+            @test caught(() -> Resend.send_email(hello())).status == 429
+            @test length(seen) == 1
+        end
+        @test send_to_a_dropping_server(; retries = 2, idempotency_key = nothing)[2] == 1
+        # A used-up quota asks for a long wait.
+        quota = """{"name":"daily_quota_exceeded","message":"You have reached your daily email quota."}"""
+        with_stub(req -> (429, quota, "Retry-After" => "3600"); retries = 2) do seen
+            seconds = @elapsed err = caught(() -> Resend.send_email(hello(); idempotency_key = "k6"))
+            @test err.name == "daily_quota_exceeded"
+            @test length(seen) == 1 && seconds < 5
+        end
+        # A refusal of the email itself.
+        with_stub(req -> (422, """{"name":"validation_error","message":"Bad"}"""); retries = 2) do seen
+            @test caught(() -> Resend.send_email(hello(); idempotency_key = "k7")).status == 422
+            @test length(seen) == 1
+        end
     end
 
     @testset "a keep-alive connection the server closed while idle does not fail the next send" begin

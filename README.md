@@ -68,7 +68,17 @@ You can also pass raw `body`, `svix_id`, `svix_timestamp`, `svix_signature`, and
 - HTTP.jl's connection and timeout errors: Resend could not be reached (10 s to
   connect, 30 s without a byte of the answer).
 
-`send_email` and `send_email_batch` never send a request twice. A send whose
-answer was lost may still have gone out, so retry with the same
+A send whose answer was lost may still have gone out, so retry with the same
 `idempotency_key`: for 24 hours Resend answers a repeated key with the first
 send's answer instead of sending again.
+
+By default a call sends its request once and leaves retries to you. With
+`retries`, it sends a request that has an `idempotency_key` again when Resend is
+over its rate limit or briefly down, or the connection dropped. It waits as long
+as Resend asks, and the whole call takes at most 40 seconds:
+
+```julia
+Resend.with_resend(ENV["RESEND_API_KEY"]; retries = 4) do
+    Resend.send_email(request; idempotency_key = "welcome-player-42")
+end
+```

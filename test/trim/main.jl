@@ -50,7 +50,7 @@ function check_webhooks()::Bool
 end
 
 function (@main)(args::Vector{String})::Cint
-    failed = Resend.with_resend(send_one, "re_trim"; base_url = "http://127.0.0.1:1")
+    failed = Resend.with_resend(send_one, "re_trim"; base_url = "http://127.0.0.1:1", retries = 1)
     batch_failed = Resend.with_resend(send_batch, "re_trim"; base_url = "http://127.0.0.1:1")
     err = Resend._api_error(422,
         "{\"statusCode\":422,\"name\":\"validation_error\",\"message\":\"Invalid `to` field.\"}")

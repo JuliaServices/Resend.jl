@@ -6,7 +6,8 @@ verifies and parses Resend's Standard Webhooks (Svix) deliveries. Requests and
 answers are typed structs, a refused request throws [`APIError`](@ref) with
 Resend's status and message, and an idempotency key makes a repeated send safe.
 
-Requests use the client that [`with_resend`](@ref) sets for a block of code.
+Requests use the client that [`with_resend`](@ref) sets for a block of code. Its
+`retries` lets it wait and send again when Resend is busy or briefly down.
 
 The package compiles with `juliac --trim=safe`.
 """
@@ -30,6 +31,13 @@ const WEBHOOK_MAX_SKEW_SECONDS = 300
 # gives up after 10 s without a connection or 30 s without a byte of the answer.
 const CONNECT_TIMEOUT_SECONDS = 10
 const READ_IDLE_TIMEOUT_SECONDS = 30
+
+# The most a whole call may take, with the waits and repeats that `retries` allows.
+const REQUEST_TIMEOUT_SECONDS = 40
+
+# Resend's rate limit starts over every second. A refusal that asks for a much longer
+# wait is a used-up quota, which the caller should hear about at once.
+const MAX_RETRY_AFTER_SECONDS = 5
 
 const _EMAIL_HEADER_DISALLOWED_CHARS = r"[\x00-\x1f\x7f\u0080-\u009f]|\v"
 const _EMAIL_SUBJECT_CONTROL_CHARS = r"[\x00-\x08\x0e-\x1f\x7f\u0080-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]+"
@@ -124,7 +132,7 @@ as `"validation_error"`, `"rate_limit_exceeded"`, or
 JSON error shape.
 
 A 429 or 5xx can succeed when sent again; send it with the same idempotency key.
-See [`is_retryable`](@ref).
+See [`is_retryable`](@ref), and `retries` in [`with_resend`](@ref).
 """
 struct APIError <: Exception
     status::Int
@@ -169,16 +177,24 @@ end
 struct Client
     api_key::String
     base_url::String
+    retries::Int
 end
 
 const RESEND_CLIENT = ScopedValue{Union{Client,Nothing}}(nothing)
 
 """
-    with_resend(f, api_key; base_url = Resend.API_BASE_URL)
+    with_resend(f, api_key; base_url = Resend.API_BASE_URL, retries = 0)
 
 Run `f()` with a client for `api_key`; every [`send_email`](@ref) and
 [`send_email_batch`](@ref) inside `f` uses it. `base_url` points the client at
 another server, such as a local stub in tests.
+
+`retries` is how many times a call may send its request again when Resend refuses it
+for the moment (HTTP 408, 429, 500, 502, 503, or 504) or the connection drops before the
+answer. The call first waits as long as Resend's `Retry-After` asks. It gives up at once
+when that is more than $MAX_RETRY_AFTER_SECONDS seconds, and in any case after
+$REQUEST_TIMEOUT_SECONDS seconds in total. Only a request with an `idempotency_key` is
+sent again, so nobody gets an email twice.
 
 ```julia
 Resend.with_resend(ENV["RESEND_API_KEY"]) do
@@ -187,11 +203,12 @@ Resend.with_resend(ENV["RESEND_API_KEY"]) do
 end
 ```
 """
-function with_resend(f::F, api_key::String; base_url::String = API_BASE_URL) where {F}
+function with_resend(f::F, api_key::String; base_url::String = API_BASE_URL, retries::Int = 0) where {F}
     isempty(strip(api_key)) && throw(ArgumentError("Resend API key is required"))
     occursin(_EMAIL_HEADER_DISALLOWED_CHARS, api_key) &&
         throw(ArgumentError("Resend API key contains invalid control characters"))
-    @with RESEND_CLIENT => Client(api_key, String(rstrip(base_url, '/'))) f()
+    retries >= 0 || throw(ArgumentError("retries can't be negative"))
+    @with RESEND_CLIENT => Client(api_key, String(rstrip(base_url, '/')), retries) f()
 end
 
 function _get_client()::Client
@@ -275,6 +292,13 @@ function _sanitize_request(req::SendEmailRequest)::SendEmailRequest
         html = req.html, text = req.text, headers = req.headers)
 end
 
+# HTTP.jl's `retry_if` hook: `false` stops, and `nothing` leaves it to HTTP.jl's rules.
+function _retry_rule(_attempt, _err, _request, response)::Union{Bool,Nothing}
+    response === nothing && return nothing
+    seconds = tryparse(Int, HTTP.header(response, "Retry-After", ""))
+    return seconds !== nothing && seconds > MAX_RETRY_AFTER_SECONDS ? false : nothing
+end
+
 function _post(path::String, message, idempotency_key::Union{String,Nothing})
     client = _get_client()
     headers = Pair{String,String}[
@@ -290,12 +314,14 @@ function _post(path::String, message, idempotency_key::Union{String,Nothing})
             throw(ArgumentError("Resend idempotency key contains invalid control characters"))
         push!(headers, "Idempotency-Key" => idempotency_key)
     end
-    # Both paths leave retries to the caller. A repeated send can duplicate
-    # delivery, and a redirect could forward credentials to another host.
+    # Without a key, a repeated send could deliver the email twice. A redirect could
+    # forward credentials to another host.
     response = HTTP.request("POST", client.base_url * path, headers,
         JSON.json(message; omit_null = true);
-        retry = false, redirect = false, status_exception = false,
-        connect_timeout = CONNECT_TIMEOUT_SECONDS, read_idle_timeout = READ_IDLE_TIMEOUT_SECONDS)
+        retry = idempotency_key !== nothing, retries = client.retries, retry_if = _retry_rule,
+        redirect = false, status_exception = false,
+        connect_timeout = CONNECT_TIMEOUT_SECONDS, read_idle_timeout = READ_IDLE_TIMEOUT_SECONDS,
+        request_timeout = REQUEST_TIMEOUT_SECONDS)
     body = String(response.body)
     200 <= response.status < 300 || throw(_api_error(Int(response.status), body))
     return body, Int(response.status)
@@ -309,10 +335,11 @@ flattens line breaks and tabs in `subject`, throws [`APIError`](@ref) when
 Resend refuses the request, and throws HTTP.jl's connection or timeout errors
 when Resend can't be reached.
 
-The call never sends the request twice. A send whose answer was lost may still
-have gone out, so retry with the same `idempotency_key` (1 to 256 characters):
-for 24 hours Resend answers a repeated key with the first send's answer instead
-of sending again, and refuses the key with a different email (HTTP 409).
+The call sends the request once, unless `retries` in [`with_resend`](@ref) allows more.
+A send whose answer was lost may still have gone out, so retry with the same
+`idempotency_key` (1 to 256 characters): for 24 hours Resend answers a repeated key with
+the first send's answer instead of sending again, and refuses the key with a different
+email (HTTP 409).
 """
 function send_email(req::SendEmailRequest;
                     idempotency_key::Union{String,Nothing} = nothing)::SendEmailResponse
@@ -329,9 +356,9 @@ call (`POST /emails/batch`) using strict batch validation
 Resend rejects the whole batch with [`APIError`](@ref) without sending any item.
 Returns an empty vector without making a request when `reqs` is empty.
 
-Every request is validated and its subject sanitized just like [`send_email`](@ref).
-The call never retries on its own; pass `idempotency_key` (1 to 256 characters)
-to make caller-driven retries safe.
+Every request is validated and its subject sanitized just like [`send_email`](@ref),
+and `idempotency_key` (1 to 256 characters) makes sending the same batch again safe in
+the same way.
 """
 function send_email_batch(reqs::AbstractVector{SendEmailRequest};
                           idempotency_key::Union{String,Nothing} = nothing)::Vector{SendEmailResponse}
