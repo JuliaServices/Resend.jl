@@ -6,8 +6,8 @@ verifies and parses Resend's Standard Webhooks (Svix) deliveries. Requests and
 answers are typed structs, a refused request throws [`APIError`](@ref) with
 Resend's status and message, and an idempotency key makes a repeated send safe.
 
-Requests use the client that [`with_resend`](@ref) sets for a block of code. Its
-`retries` lets it wait and send again when Resend is busy or briefly down.
+Requests use the client that [`with_resend`](@ref) sets for a block of code.
+Set `retries` there to retry keyed sends when Resend is busy or briefly down.
 
 The package compiles with `juliac --trim=safe`.
 """
@@ -32,11 +32,10 @@ const WEBHOOK_MAX_SKEW_SECONDS = 300
 const CONNECT_TIMEOUT_SECONDS = 10
 const READ_IDLE_TIMEOUT_SECONDS = 30
 
-# The most a whole call may take, with the waits and repeats that `retries` allows.
+# One HTTP deadline covers all attempts and the waits between them.
 const REQUEST_TIMEOUT_SECONDS = 40
 
-# Resend's rate limit starts over every second. A refusal that asks for a much longer
-# wait is a used-up quota, which the caller should hear about at once.
+# Keep automatic retries short. The caller can schedule a longer wait.
 const MAX_RETRY_AFTER_SECONDS = 5
 
 const _EMAIL_HEADER_DISALLOWED_CHARS = r"[\x00-\x1f\x7f\u0080-\u009f]|\v"
@@ -189,12 +188,13 @@ Run `f()` with a client for `api_key`; every [`send_email`](@ref) and
 [`send_email_batch`](@ref) inside `f` uses it. `base_url` points the client at
 another server, such as a local stub in tests.
 
-`retries` is how many times a call may send its request again when Resend refuses it
-for the moment (HTTP 408, 429, 500, 502, 503, or 504) or the connection drops before the
-answer. The call first waits as long as Resend's `Retry-After` asks. It gives up at once
-when that is more than $MAX_RETRY_AFTER_SECONDS seconds, and in any case after
-$REQUEST_TIMEOUT_SECONDS seconds in total. Only a request with an `idempotency_key` is
-sent again, so nobody gets an email twice.
+`retries` limits the number of extra attempts per send (default zero). Only a
+send with a nonblank `idempotency_key` qualifies. HTTP.jl can retry transient
+connection failures before the response headers and HTTP 408, 429, 500, 502,
+503, or 504. It waits for `Retry-After` on 429 and 503 when the delay is 0 to
+$MAX_RETRY_AFTER_SECONDS whole seconds. A 429 without a delay or a response
+with a delay the client cannot honor goes straight to the caller. Each send
+has a $REQUEST_TIMEOUT_SECONDS-second HTTP deadline including waits.
 
 ```julia
 Resend.with_resend(ENV["RESEND_API_KEY"]) do
@@ -292,11 +292,19 @@ function _sanitize_request(req::SendEmailRequest)::SendEmailRequest
         html = req.html, text = req.text, headers = req.headers)
 end
 
-# HTTP.jl's `retry_if` hook: `false` stops, and `nothing` leaves it to HTTP.jl's rules.
-function _retry_rule(_attempt, _err, _request, response)::Union{Bool,Nothing}
+# A callable struct keeps the hook's type concrete through HTTP.jl for juliac.
+# Only veto a retry (false) or defer to HTTP.jl (nothing).
+struct _RetryRule end
+
+function (::_RetryRule)(_attempt, _err, _request, response)::Union{Bool,Nothing}
     response === nothing && return nothing
-    seconds = tryparse(Int, HTTP.header(response, "Retry-After", ""))
-    return seconds !== nothing && seconds > MAX_RETRY_AFTER_SECONDS ? false : nothing
+    delay = HTTP.header(response, "Retry-After", nothing)
+    # A 429 can also mean the daily or monthly quota is exhausted.
+    delay === nothing && return response.status == 429 ? false : nothing
+    # HTTP.jl honors Retry-After only on 429 and 503. Resend uses whole seconds.
+    response.status in (429, 503) || return false
+    seconds = tryparse(Int, delay)
+    return seconds !== nothing && 0 <= seconds <= MAX_RETRY_AFTER_SECONDS ? nothing : false
 end
 
 function _post(path::String, message, idempotency_key::Union{String,Nothing})
@@ -314,11 +322,12 @@ function _post(path::String, message, idempotency_key::Union{String,Nothing})
             throw(ArgumentError("Resend idempotency key contains invalid control characters"))
         push!(headers, "Idempotency-Key" => idempotency_key)
     end
-    # Without a key, a repeated send could deliver the email twice. A redirect could
-    # forward credentials to another host.
+    # HTTP strips surrounding whitespace from header values. An empty key
+    # cannot protect against duplicate delivery if the response is lost.
+    retries = idempotency_key === nothing || isempty(strip(idempotency_key)) ? 0 : client.retries
     response = HTTP.request("POST", client.base_url * path, headers,
         JSON.json(message; omit_null = true);
-        retry = idempotency_key !== nothing, retries = client.retries, retry_if = _retry_rule,
+        retry = retries > 0, retries, retry_if = _RetryRule(),
         redirect = false, status_exception = false,
         connect_timeout = CONNECT_TIMEOUT_SECONDS, read_idle_timeout = READ_IDLE_TIMEOUT_SECONDS,
         request_timeout = REQUEST_TIMEOUT_SECONDS)
@@ -335,7 +344,7 @@ flattens line breaks and tabs in `subject`, throws [`APIError`](@ref) when
 Resend refuses the request, and throws HTTP.jl's connection or timeout errors
 when Resend can't be reached.
 
-The call sends the request once, unless `retries` in [`with_resend`](@ref) allows more.
+Set `retries` in [`with_resend`](@ref) to retry sends with a nonblank key.
 A send whose answer was lost may still have gone out, so retry with the same
 `idempotency_key` (1 to 256 characters): for 24 hours Resend answers a repeated key with
 the first send's answer instead of sending again, and refuses the key with a different
@@ -356,9 +365,8 @@ call (`POST /emails/batch`) using strict batch validation
 Resend rejects the whole batch with [`APIError`](@ref) without sending any item.
 Returns an empty vector without making a request when `reqs` is empty.
 
-Every request is validated and its subject sanitized just like [`send_email`](@ref),
-and `idempotency_key` (1 to 256 characters) makes sending the same batch again safe in
-the same way.
+Every request is validated and its subject sanitized just like [`send_email`](@ref).
+The same retry rules apply, with one `idempotency_key` for the entire batch.
 """
 function send_email_batch(reqs::AbstractVector{SendEmailRequest};
                           idempotency_key::Union{String,Nothing} = nothing)::Vector{SendEmailResponse}

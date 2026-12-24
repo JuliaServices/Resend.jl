@@ -18,8 +18,8 @@ function with_stub(f, answer; retries = 0, server_kwargs...)
         headers = Dict(name => HTTP.header(req, name, "") for name in
             ("Authorization", "Content-Type", "Idempotency-Key", "X-Batch-Validation"))
         push!(seen, (; method = req.method, target = req.target, body = String(req.body), headers))
-        status, body, headers... = answer(req)
-        return HTTP.Response(status, ["Content-Type" => "application/json", headers...], body)
+        status, body, extra_headers... = answer(req)
+        return HTTP.Response(status, ["Content-Type" => "application/json", extra_headers...], body)
     end
     try
         return Resend.with_resend(() -> f(seen), KEY; base_url = "http://127.0.0.1:$port", retries)
@@ -283,19 +283,24 @@ end
         @test Resend.parse_webhook(body_str).data.email_id == "em_123"
     end
 
-    # Sends to a server that closes each connection without answering, and returns the error
-    # and how many connections it took.
+    # Lose the response after the server has received the complete POST.
     function send_to_a_dropping_server(; retries, idempotency_key)
         port, listener = Sockets.listenany(Sockets.localhost, 0)
-        connections = Ref(0)
-        @async try
-            while true
-                sock = Sockets.accept(listener)
-                connections[] += 1
-                readavailable(sock)
+        requests = Tuple{String,String}[]
+        acceptor = @async while isopen(listener)
+            sock = try
+                Sockets.accept(listener)
+            catch
+                isopen(listener) && rethrow()
+                break
+            end
+            try
+                req = HTTP.read_request(sock)
+                body = String(read(sock, req.content_length))
+                push!(requests, (HTTP.header(req, "Idempotency-Key"), body))
+            finally
                 close(sock)
             end
-        catch
         end
         err = try
             Resend.with_resend(KEY; base_url = "http://127.0.0.1:$port", retries) do
@@ -303,8 +308,10 @@ end
             end
         finally
             close(listener)
+            wait(acceptor)
         end
-        return err, connections[]
+        @test err isa Exception && HTTP.isrecoverable(err)
+        return requests
     end
     busy = """{"name":"rate_limit_exceeded","message":"Too many requests."}"""
 
@@ -314,29 +321,31 @@ end
             @test err isa Resend.APIError && err.status == 503
             @test length(seen) == 1
         end
-        err, connections = send_to_a_dropping_server(; retries = 0, idempotency_key = "k2")
-        @test err !== nothing && !(err isa Resend.APIError)
-        @test connections == 1
+        @test length(send_to_a_dropping_server(; retries = 0, idempotency_key = "k2")) == 1
         @test_throws ArgumentError Resend.with_resend(() -> nothing, KEY; retries = -1)
     end
 
     @testset "retries waits as long as Resend asks and sends the same request again" begin
-        calls = Ref(0)
-        first_refused(req) = (calls[] += 1) == 1 ? (429, busy, "Retry-After" => "1") : accepted(req)
+        arrivals = UInt64[]
+        function first_refused(req)
+            push!(arrivals, time_ns())
+            return length(arrivals) == 1 ? (429, busy, "Retry-After" => "1") : accepted(req)
+        end
         with_stub(first_refused; retries = 2) do seen
-            seconds = @elapsed response = Resend.send_email(hello(); idempotency_key = "k3")
+            response = Resend.send_email(hello(); idempotency_key = "k3")
             @test response.id == "email_1"
             @test length(seen) == 2 && seen[1] == seen[2]
-            @test seconds >= 1
+            @test arrivals[2] - arrivals[1] >= 1_000_000_000
         end
         with_stub(req -> (503, "down"); retries = 2) do seen
             err = caught(() -> Resend.send_email_batch([hello()]; idempotency_key = "k4"))
             @test err isa Resend.APIError && err.status == 503
-            @test length(seen) == 3
+            @test length(seen) == 3 && allequal(seen)
+            @test first(seen).headers["Idempotency-Key"] == "k4"
         end
-        err, connections = send_to_a_dropping_server(; retries = 2, idempotency_key = "k5")
-        @test err !== nothing && !(err isa Resend.APIError)
-        @test connections == 3
+        requests = send_to_a_dropping_server(; retries = 2, idempotency_key = "k5")
+        @test length(requests) == 3 && allequal(requests)
+        @test first(requests) == ("k5", JSON.json(hello(); omit_null = true))
     end
 
     @testset "retries never repeats a request that could deliver twice or can't succeed soon" begin
@@ -345,13 +354,20 @@ end
             @test caught(() -> Resend.send_email(hello())).status == 429
             @test length(seen) == 1
         end
-        @test send_to_a_dropping_server(; retries = 2, idempotency_key = nothing)[2] == 1
-        # A used-up quota asks for a long wait.
+        for key in (nothing, "   ")
+            @test length(send_to_a_dropping_server(; retries = 2, idempotency_key = key)) == 1
+        end
+        # A quota refusal need not specify a reset time.
         quota = """{"name":"daily_quota_exceeded","message":"You have reached your daily email quota."}"""
-        with_stub(req -> (429, quota, "Retry-After" => "3600"); retries = 2) do seen
-            seconds = @elapsed err = caught(() -> Resend.send_email(hello(); idempotency_key = "k6"))
-            @test err.name == "daily_quota_exceeded"
-            @test length(seen) == 1 && seconds < 5
+        for reply in ((429, quota), (429, quota, "Retry-After" => "6"),
+                      (503, "down", "Retry-After" => "Thu, 01 Jan 2099 00:00:00 GMT"),
+                      (503, "down", "Retry-After" => "invalid"),
+                      (500, "down", "Retry-After" => "1"))
+            with_stub(req -> reply; retries = 1) do seen
+                err = caught(() -> Resend.send_email(hello(); idempotency_key = "k6"))
+                @test err isa Resend.APIError && err.status == first(reply)
+                @test length(seen) == 1
+            end
         end
         # A refusal of the email itself.
         with_stub(req -> (422, """{"name":"validation_error","message":"Bad"}"""); retries = 2) do seen

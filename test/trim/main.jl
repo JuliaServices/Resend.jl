@@ -13,7 +13,7 @@ function send_one()::Bool
         println(Core.stdout, "send_email: unexpected answer")
         return false
     catch e
-        e isa Resend.APIError && rethrow()
+        e isa Resend.HTTP.ConnectError || rethrow()
         println(Core.stdout, "send_email to a closed port failed: ", nameof(typeof(e)))
         return true
     end
@@ -27,7 +27,7 @@ function send_batch()::Bool
         println(Core.stdout, "send_email_batch: unexpected answer")
         return false
     catch e
-        e isa Resend.APIError && rethrow()
+        e isa Resend.HTTP.ConnectError || rethrow()
         println(Core.stdout, "send_email_batch to a closed port failed: ", nameof(typeof(e)))
         return true
     end
