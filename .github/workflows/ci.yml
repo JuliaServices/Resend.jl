@@ -35,6 +35,9 @@ jobs:
           version: ${{ matrix.version }}
       - uses: julia-actions/cache@v2
       - uses: julia-actions/julia-buildpkg@v1
+      - name: Exercise the retry policy on the oldest supported HTTP.jl
+        if: matrix.version == 'min' && runner.os == 'Linux'
+        run: julia --project=. -e 'using Pkg; Pkg.pin(name="HTTP", version=v"2.14.0")'
       - uses: julia-actions/julia-runtest@v1
   trim:
     name: juliac --trim=safe

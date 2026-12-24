@@ -65,10 +65,29 @@ You can also pass raw `body`, `svix_id`, `svix_timestamp`, `svix_signature`, and
   Resend's error `name` (such as `"validation_error"`), and its `message`.
   `Resend.is_retryable(err)` reports whether a refusal is transient (HTTP 408,
   425, 429, 5xx, or 409 `concurrent_idempotent_requests` / `resource_locked`).
-- HTTP.jl's connection and timeout errors: Resend could not be reached (10 s to
-  connect, 30 s without a byte of the answer).
+- HTTP.jl's connection and timeout errors cover failures talking to Resend.
+  Each send has 10 seconds to connect, 30 seconds between reads, and a
+  40-second HTTP deadline across all attempts and waits.
 
-`send_email` and `send_email_batch` never send a request twice. A send whose
-answer was lost may still have gone out, so retry with the same
+A send whose answer was lost may still have gone out, so retry with the same
 `idempotency_key`: for 24 hours Resend answers a repeated key with the first
 send's answer instead of sending again.
+
+By default, `retries = 0` leaves retries to you. Set `retries` to allow up to
+that many extra attempts for each email or batch with a nonblank
+`idempotency_key`. Use a unique key for each new send.
+
+```julia
+Resend.with_resend(ENV["RESEND_API_KEY"]; retries = 4) do
+    Resend.send_email(request; idempotency_key = "welcome-player-42")
+end
+```
+
+Automatic retries cover transient connection failures before the response
+headers and HTTP 408, 429, 500, 502, 503, and 504. For a 429, the client needs
+a short `Retry-After` because a 429 can also mean your quota is exhausted.
+On 429 and 503 it waits for the requested 0 to 5 whole seconds. If it cannot
+honor a `Retry-After` header, it returns the error immediately.
+
+Independently of this setting, HTTP.jl can resend a request on a new HTTP/2
+connection when the server signals that it did not process the original.
